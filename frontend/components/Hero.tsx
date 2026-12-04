@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
+import { useAuth } from "./AuthProvider";
 import { useScenario } from "./ScenarioProvider";
 import type { LiveLocation, PreviewResult } from "./ScenarioProvider";
 
@@ -25,6 +26,7 @@ export default function Hero() {
     geocodeLocations,
     previewLocation,
   } = useScenario();
+  const { user, can } = useAuth();
   const busy = phase === "running";
 
   const [query, setQuery] = useState("");
@@ -295,11 +297,21 @@ export default function Hero() {
 
           <button
             onClick={handleRun}
-            disabled={!canRun}
+            disabled={!canRun || !can.runScenarios}
             className="mt-8 inline-block bg-accent px-10 py-4 font-display text-base font-bold tracking-tight text-background transition-transform duration-200 ease-out hover:-translate-y-0.5 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {busy ? "Running…" : "Run a scenario"}
           </button>
+          {!user ? (
+            <p className="mt-3 font-mono text-[11px] leading-relaxed tracking-[0.1em] text-muted">
+              Sign in to run a scenario — running is attributed to your account.
+            </p>
+          ) : !can.runScenarios ? (
+            <p className="mt-3 font-mono text-[11px] leading-relaxed tracking-[0.1em] text-muted">
+              Your role ({user.role}) is read-only. An operator, approver, or
+              admin can run scenarios.
+            </p>
+          ) : null}
           {dataMode === "live" && !resolvedLocation && !busy ? (
             <p className="mt-2 font-mono text-[11px] tracking-[0.1em] text-muted">
               Pick a location to enable live data.

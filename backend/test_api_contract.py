@@ -2,6 +2,7 @@
 import time
 import uuid
 
+from conftest import TEST_PASSWORD
 from testutils import get, post, start_scenario, unique_sid
 
 
@@ -35,28 +36,35 @@ def test_approval_contract_4xx_and_idempotent(server_stub):
         assert r.status_code == code, f"{r.status_code} != {code}: {r.text}"
 
     # --- approve -> idempotent repeat -> flip is 409 -------------
-    r = post(base, f"/scenarios/{scenario_id}/conflicts/{c1}/approve", {"approved_by": "op-1"})
+    r = post(base, f"/scenarios/{scenario_id}/conflicts/{c1}/approve", {})
     ok_(r, 200)
     assert r.json()["all_resolved"] is False
 
-    r2 = post(base, f"/scenarios/{scenario_id}/conflicts/{c1}/approve", {"approved_by": "op-1"})
+    r2 = post(base, f"/scenarios/{scenario_id}/conflicts/{c1}/approve", {})
     ok_(r2, 200)
     assert r2.json()["status"] == "approved"
 
     r = post(
         base,
         f"/scenarios/{scenario_id}/conflicts/{c1}/override",
-        {"approved_by": "op-1", "override_reason": "switch", "override_decision": "logistics"},
+        {"override_reason": "switch", "override_decision": "logistics"},
     )
     ok_(r, 409)
 
-    # --- blank human fields are 409 ------------------------------
-    r = post(base, f"/scenarios/{scenario_id}/conflicts/{c2}/approve", {"approved_by": "  "})
-    ok_(r, 409)
+    # --- Prompt 19: a client-supplied approver is now REJECTED, not honoured.
+    # This is the security-relevant half of the identity change: an old client
+    # posting approved_by gets a 422 from extra="forbid" rather than having a
+    # typed name silently recorded.
+    r = post(
+        base,
+        f"/scenarios/{scenario_id}/conflicts/{c2}/approve",
+        {"approved_by": "someone-else"},
+    )
+    ok_(r, 422)
 
     # --- malformed override body is 422 --------------------------
     r = post(
-        base, f"/scenarios/{scenario_id}/conflicts/{c2}/override", {"approved_by": "op"}
+        base, f"/scenarios/{scenario_id}/conflicts/{c2}/override", {"override_reason": "x"}
     )
     ok_(r, 422)
 
@@ -64,7 +72,7 @@ def test_approval_contract_4xx_and_idempotent(server_stub):
     r = post(
         base,
         f"/scenarios/{scenario_id}/conflicts/{c2}/override",
-        {"approved_by": "op-2", "override_reason": "  ", "override_decision": "logistics"},
+        {"override_reason": "  ", "override_decision": "logistics"},
     )
     ok_(r, 409)
 
@@ -72,7 +80,7 @@ def test_approval_contract_4xx_and_idempotent(server_stub):
     r = post(
         base,
         f"/scenarios/{scenario_id}/conflicts/{c2}/override",
-        {"approved_by": "op-2", "override_reason": "traffic jam on route", "override_decision": "logistics"},
+        {"override_reason": "traffic jam on route", "override_decision": "logistics"},
     )
     ok_(r, 200)
     assert r.json()["status"] == "overridden"
@@ -82,12 +90,12 @@ def test_approval_contract_4xx_and_idempotent(server_stub):
     r = post(
         base,
         f"/scenarios/{scenario_id}/conflicts/{uuid.uuid4()}/approve",
-        {"approved_by": "op"},
+        {},
     )
     ok_(r, 404)
 
     # --- last approve completes -----------------------------------
-    r = post(base, f"/scenarios/{scenario_id}/conflicts/{c3}/approve", {"approved_by": "op-3"})
+    r = post(base, f"/scenarios/{scenario_id}/conflicts/{c3}/approve", {})
     ok_(r, 200)
     assert r.json()["all_resolved"] is True
 
@@ -105,12 +113,12 @@ def test_unknown_scenario_and_conflict_return_404(server_stub):
     r = get(base, "/scenarios/no-such-scenario")
     assert r.status_code == 404
 
-    r = post(base, "/scenarios/no-such-scenario/conflicts/c1/approve", {"approved_by": "op"})
+    r = post(base, "/scenarios/no-such-scenario/conflicts/c1/approve", {})
     assert r.status_code == 404
 
     r = post(
         base,
         "/scenarios/no-such-scenario/conflicts/c1/override",
-        {"approved_by": "op", "override_reason": "x", "override_decision": "logistics"},
+        {"override_reason": "x", "override_decision": "logistics"},
     )
     assert r.status_code == 404

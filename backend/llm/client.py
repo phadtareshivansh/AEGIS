@@ -14,7 +14,20 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
 
-AEGIS_LLM_STUB = os.getenv("AEGIS_LLM_STUB", "0") == "1"
+def _stub_enabled() -> bool:
+    """Whether the deterministic stub seam is on.
+
+    Read at call time rather than import time. The old import-time constant
+    meant a process that set ``AEGIS_LLM_STUB=1`` after importing this module
+    (notably: a pytest run whose conftest had already been imported) silently
+    kept the *real* client, and with no API key that produced empty output
+    instead of a loud failure. Call-time evaluation makes the seam honest.
+    """
+    return os.getenv("AEGIS_LLM_STUB", "0") == "1"
+
+
+# Backwards-compatible alias for anything that imported the constant.
+AEGIS_LLM_STUB = _stub_enabled()
 
 DEFAULT_MAX_TOKENS = 512
 DEFAULT_TEMPERATURE = 0.7
@@ -204,7 +217,7 @@ async def generate(
 ) -> str:
     """Generate a full text completion. Provider-agnostic."""
     full_messages = _build_messages(system_prompt, messages)
-    if AEGIS_LLM_STUB:
+    if _stub_enabled():
         return _stub_content(system_prompt, full_messages)
 
     for attempt in range(1, 3):
@@ -230,7 +243,7 @@ async def generate_stream(
 ) -> AsyncGenerator[str, None]:
     """Stream text chunks as they arrive. Provider-agnostic."""
     full_messages = _build_messages(system_prompt, messages)
-    if AEGIS_LLM_STUB:
+    if _stub_enabled():
         chunks, _ = _stub_tuple(system_prompt, full_messages)
         for chunk in chunks:
             yield chunk

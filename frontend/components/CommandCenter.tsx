@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
+import { useAuth } from "./AuthProvider";
 import { useScenario } from "./ScenarioProvider";
 import type { DebateEntry, Entry, ScenarioEvent } from "./ScenarioProvider";
 import SimulationPanel from "./SimulationPanel";
@@ -101,7 +102,7 @@ function TurnBubble({
 
 function ResolutionCallout({ entry }: { entry: DebateEntry }) {
   const { approveConflict, overrideConflict } = useScenario();
-  const [approver, setApprover] = useState("");
+  const { user, can } = useAuth();
   const [overrideOpen, setOverrideOpen] = useState(false);
   const [overrideReason, setOverrideReason] = useState("");
   const [overrideDecision, setOverrideDecision] = useState("");
@@ -137,22 +138,22 @@ function ResolutionCallout({ entry }: { entry: DebateEntry }) {
     </span>
   );
 
+  // The approver is the signed-in user (Prompt 19) — nothing to type.
   async function handleApprove() {
-    if (!approver.trim() || busy) return;
+    if (busy || !can.approve) return;
     setBusy(true);
     try {
-      await approveConflict(entry.conflictId, approver.trim());
+      await approveConflict(entry.conflictId);
     } finally {
       setBusy(false);
     }
   }
 
   async function handleOverrideSubmit() {
-    if (!approver.trim() || !overrideReason.trim() || !overrideDecision.trim() || busy) return;
+    if (!overrideReason.trim() || !overrideDecision.trim() || busy || !can.approve) return;
     setBusy(true);
     try {
       await overrideConflict(entry.conflictId, {
-        approved_by: approver.trim(),
         override_reason: overrideReason.trim(),
         override_decision: overrideDecision.trim(),
       });
@@ -259,27 +260,32 @@ function ResolutionCallout({ entry }: { entry: DebateEntry }) {
 
       {entry.pending && !finalized ? (
         <div className="mt-4 border-t border-accent/30 pt-4">
-          {!overrideOpen ? (
+          {!can.approve ? (
+            /* Hidden, not disabled — and explained, so a viewer/operator is
+               never left wondering whether the control is broken. The real
+               enforcement is server-side (403), this is only the UI. */
+            <p className="font-mono text-[11px] leading-relaxed tracking-wider text-muted">
+              ⚠ AWAITING A HUMAN APPROVER
+              <br />
+              Your role ({user?.role ?? "signed out"}) cannot approve or
+              override. An approver or admin must act on this conflict.
+            </p>
+          ) : !overrideOpen ? (
             <>
-              <div className="mb-3 flex flex-col gap-2 sm:flex-row">
-                <input
-                  value={approver}
-                  onChange={(e) => setApprover(e.target.value)}
-                  placeholder="Your name / role *"
-                  className="w-full flex-1 border border-white/15 bg-background/60 px-3 py-2 font-mono text-xs text-foreground outline-none placeholder:text-muted focus:border-accent"
-                />
-              </div>
+              <p className="mb-3 font-mono text-[11px] tracking-[0.25em] text-muted">
+                DECIDING AS {user?.display_name.toUpperCase()} · {user?.role.toUpperCase()}
+              </p>
               <div className="flex flex-wrap gap-3">
                 <button
                   onClick={handleApprove}
-                  disabled={!approver.trim() || busy}
+                  disabled={busy}
                   className="border border-accent bg-accent px-5 py-2 font-display text-xs font-bold tracking-tight text-background transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {busy ? "Submitting…" : "Approve"}
                 </button>
                 <button
                   onClick={() => setOverrideOpen(true)}
-                  disabled={!approver.trim()}
+                  disabled={busy}
                   className="border border-amber-400/60 px-5 py-2 font-display text-xs font-bold tracking-tight text-amber-300 transition-colors hover:bg-amber-400/10 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Override…
@@ -291,12 +297,6 @@ function ResolutionCallout({ entry }: { entry: DebateEntry }) {
               <p className="font-mono text-[11px] tracking-[0.25em] text-amber-400">
                 OVERRIDE — HUMAN DECISION WINS
               </p>
-              <input
-                value={approver}
-                onChange={(e) => setApprover(e.target.value)}
-                placeholder="Your name / role *"
-                className="w-full border border-white/15 bg-background/60 px-3 py-2 font-mono text-xs text-foreground outline-none placeholder:text-muted focus:border-amber-400"
-              />
               <textarea
                 value={overrideReason}
                 onChange={(e) => setOverrideReason(e.target.value)}
@@ -314,12 +314,7 @@ function ResolutionCallout({ entry }: { entry: DebateEntry }) {
               <div className="flex flex-wrap gap-3">
                 <button
                   onClick={handleOverrideSubmit}
-                  disabled={
-                    !approver.trim() ||
-                    !overrideReason.trim() ||
-                    !overrideDecision.trim() ||
-                    busy
-                  }
+                  disabled={!overrideReason.trim() || !overrideDecision.trim() || busy}
                   className="border border-amber-400 bg-amber-400 px-5 py-2 font-display text-xs font-bold tracking-tight text-background transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {busy ? "Submitting…" : "Apply override"}

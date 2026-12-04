@@ -122,6 +122,9 @@ async def test_parallel_graph_preserves_both_results():
             if mode == "updates":
                 for node_name, update in chunk.items():
                     seen_nodes.append(node_name)
+                    # A graph node may legitimately return None (no-op
+                    # update); main._run_debate normalises the same way.
+                    update = update or {}
                     events.extend(update.get("events", []))
                     for k, v in update.items():
                         if k == "events":

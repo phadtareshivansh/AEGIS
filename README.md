@@ -65,6 +65,23 @@ Disaster response today is siloed. Flood and cyclone forecasts, resource invento
 
 AEGIS doesn't try to remove the human from that decision. It tries to make the decision **faster to reach**, the tradeoffs **easier to see**, and the outcome **auditable after the fact** — three things manual coordination structurally struggles to do under pressure.
 
+### Identity and accountability
+
+Every approval and override is attributed to a **real account**, not a typed
+name. AEGIS ships a role ladder (`viewer` → `operator` → `approver` → `admin`)
+enforced on the server for each mutating endpoint, so a read-only account that
+calls the approval API directly receives a `403` rather than being stopped only
+by a hidden button. Sessions are opaque tokens in an **httpOnly cookie**; the
+database stores only a SHA-256 of each token, so a database dump yields no
+usable sessions.
+
+The first account created on a fresh deployment becomes the `admin`
+(there is no admin to authorise it otherwise); every later registration
+requires an authenticated admin. Each resolution records *both* the display
+name at decision time (immutable historical record) and a foreign key to the
+acting user (live reference), so a later rename cannot rewrite who approved
+what.
+
 > **What AEGIS is not:** a certified emergency-management system, a replacement for official meteorological or disaster-authority alerts, or a system designed to make unilateral decisions in a live emergency. See [Roadmap & Limitations](#️-roadmap--limitations).
 
 <br/>
@@ -203,10 +220,10 @@ Every agent result, negotiation turn, and human decision is persisted to Postgre
 
 | Orchestration & Backend | AI / LLM Layer | Prediction & Policy | Frontend |
 |:---:|:---:|:---:|:---:|
-| LangGraph | Groq API — Llama 3.3 70B | Rule-based weighted scoring | Next.js (App Router, TS) |
+| LangGraph | Groq API — Qwen3 (Llama 3.3 70B was replaced for time-to-first-token) | Rule-based weighted scoring | Next.js (App Router, TS) |
 | FastAPI (async) | Ollama (local, offline fallback) | Backtested against real flood data | Tailwind CSS |
 | Native WebSockets | Swappable client — one-file provider switch | Independent, auditable policy | Framer Motion |
-| SQLAlchemy 2.0 + asyncpg + Alembic | — | Runs without any LLM call | — |
+| SQLAlchemy 2.0 + asyncpg + Alembic | — | Runs without any LLM call | bcrypt + server-side sessions |
 
 </div>
 
@@ -240,7 +257,7 @@ cp .env.example .env
 # Fill in DATABASE_URL, LLM_PROVIDER, and either GROQ_API_KEY or OLLAMA_BASE_URL
 
 docker compose up -d db
-alembic upgrade head
+alembic upgrade head      # required: scenarios read identity + inventory from Postgres
 uvicorn main:app --reload
 ```
 
@@ -271,8 +288,8 @@ Visit `http://localhost:3000`.
 | `WS` | `/ws/feed/{scenario_id}` | Live event stream; falls back to stored-event replay |
 | `GET` | `/scenarios` | List past scenarios |
 | `GET` | `/scenarios/{id}` | Full replay: events, conflicts, negotiation turns, resolutions |
-| `POST` | `/scenarios/{id}/conflicts/{conflict_id}/approve` | Approve a proposed resolution — requires approver identity |
-| `POST` | `/scenarios/{id}/conflicts/{conflict_id}/override` | Override with a human decision + reason — requires approver identity |
+| `POST` | `/scenarios/{id}/conflicts/{conflict_id}/approve` | Approve a proposed resolution — the approver is the authenticated session (empty body) |
+| `POST` | `/scenarios/{id}/conflicts/{conflict_id}/override` | Override with a human decision + reason — attributed to the authenticated session |
 
 </div>
 

@@ -1,26 +1,35 @@
 import asyncio
 import json
 import os
+import uuid
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
+import auth
 from agents.pipeline import build_debate_graph, build_briefing_graph
 from agents.sensing import (
     geocode,
     list_live_locations,
     probe_location,
 )
-from db.models import Conflict, Scenario
+from db.models import ROLES, Conflict, Scenario
 from db.repo import (
     AWAITING_APPROVAL,
     DuplicateClientId,
+    DuplicateEmail,
     append_event,
     call_with_retry,
+    count_users,
+    create_user,
+    get_user_by_email,
+    list_users,
+    revoke_user_sessions,
+    update_user_role,
     get_final_resolutions,
     get_scenario as repo_get_scenario,
     insert_scenario,
@@ -81,13 +90,165 @@ class RunScenarioRequest(BaseModel):
 
 
 class ApproveRequest(BaseModel):
-    approved_by: str
+    """Empty by design.
+
+    The approver is the authenticated session, not a client-supplied string —
+    ``extra="forbid"`` makes an old client that still posts ``approved_by``
+    fail loudly with a 422 instead of being silently ignored.
+    """
+
+    model_config = {"extra": "forbid"}
 
 
 class OverrideRequest(BaseModel):
-    approved_by: str
+    model_config = {"extra": "forbid"}
+
     override_reason: str
     override_decision: str
+
+
+class RegisterRequest(BaseModel):
+    email: str
+    display_name: str
+    password: str
+    role: str = "operator"
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ChangeRoleRequest(BaseModel):
+    role: str
+
+
+# ---- Identity ---------------------------------------------------------------
+
+
+def _user_payload(user) -> dict:
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "display_name": user.display_name,
+        "role": user.role,
+        "permissions": {
+            "run_scenarios": auth.can_run_scenarios(user.role),
+            "approve": auth.can_approve(user.role),
+            "edit_inventory": auth.can_edit_inventory(user.role),
+        },
+    }
+
+
+@app.post("/auth/register", status_code=201)
+async def register(body: RegisterRequest, request: Request, response: Response):
+    """Create an account.
+
+    Bootstrap rule: if the ``users`` table is empty, the first registration
+    becomes ``admin`` regardless of the requested role — there is no admin to
+    authorise it yet. Every subsequent registration requires an authenticated
+    admin, and always honours the requested role.
+    """
+    if body.role not in ROLES:
+        raise HTTPException(status_code=422, detail=f"role must be one of {list(ROLES)}")
+    try:
+        existing = await call_with_retry(count_users)
+    except Exception as exc:  # DB blip must not become a 500 with no context
+        raise HTTPException(status_code=503, detail=f"identity store unavailable: {exc}")
+
+    first_user = existing == 0
+    if not first_user:
+        current = await auth.get_current_user(request)
+        if current is None:
+            raise HTTPException(status_code=401, detail="authentication required")
+        if not auth.can_edit_inventory(current.role):
+            raise HTTPException(
+                status_code=403, detail="only an admin may create accounts"
+            )
+
+    try:
+        password_hash = auth.hash_password(body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    if not body.display_name.strip():
+        raise HTTPException(status_code=422, detail="display_name is required")
+
+    role = "admin" if first_user else body.role
+    try:
+        user = await create_user(
+            email=body.email,
+            display_name=body.display_name,
+            password_hash=password_hash,
+            role=role,
+        )
+    except DuplicateEmail:
+        raise HTTPException(status_code=409, detail="email already registered")
+
+    # Log the first user straight in — they are the bootstrap admin.
+    if first_user:
+        token, expires_at = await auth.create_session(user.id)
+        auth.set_session_cookie(response, token, expires_at)
+    return _user_payload(user)
+
+
+@app.post("/auth/login")
+async def login(body: LoginRequest, response: Response):
+    user = await get_user_by_email(body.email)
+    # Verify even when the user is unknown, against a dummy digest, so the
+    # response time does not reveal whether an address exists.
+    stored = user.password_hash if user else "$2b$12$" + "x" * 53
+    ok = auth.verify_password(body.password, stored)
+    if user is None or not ok:
+        raise HTTPException(status_code=401, detail="invalid email or password")
+    token, expires_at = await auth.create_session(user.id)
+    auth.set_session_cookie(response, token, expires_at)
+    return _user_payload(user)
+
+
+@app.post("/auth/logout")
+async def logout(request: Request, response: Response):
+    await auth.delete_session(request.cookies.get(auth.COOKIE_NAME))
+    auth.clear_session_cookie(response)
+    return {"ok": True}
+
+
+@app.get("/auth/me")
+async def me(request: Request):
+    user = await auth.get_current_user(request)
+    if user is None:
+        raise HTTPException(status_code=401, detail="authentication required")
+    return _user_payload(user)
+
+
+@app.get("/auth/users")
+async def auth_list_users(admin=Depends(auth.require_role("admin"))):
+    return await list_users()
+
+
+@app.patch("/auth/users/{user_id}/role")
+async def auth_change_role(
+    user_id: str,
+    body: ChangeRoleRequest,
+    admin=Depends(auth.require_role("admin")),
+):
+    """Change a user's role.
+
+    Guard rails: unknown roles are 422, and an admin cannot demote the last
+    remaining admin (which would lock everyone out of user management).
+    Existing sessions for the target user are revoked so a demotion takes
+    effect immediately instead of on next login.
+    """
+    if body.role not in ROLES:
+        raise HTTPException(status_code=422, detail=f"role must be one of {list(ROLES)}")
+    try:
+        updated = await update_user_role(user_id, body.role)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    await revoke_user_sessions(uuid.UUID(updated["id"]))
+    return updated
 
 
 @app.get("/health")
@@ -176,7 +337,23 @@ async def _run_debate(
     try:
         async for mode, chunk in graph.astream(state, stream_mode=["updates", "custom"]):
             if mode == "custom":
-                await queue.put(chunk["event"])
+                event = chunk["event"]
+                data = event.get("data") or {}
+                # Streaming deltas are transport-only (see agents/negotiator
+                # ._stream_turn). The non-streaming completion for each turn IS
+                # record-worthy: persist it so the event log contains what was
+                # actually argued, not just the final resolution. Order is
+                # persist-then-publish, matching every other write path.
+                if event.get("type") == "negotiation_turn" and data.get("streaming") is False:
+                    try:
+                        await append_event(scenario_uuid, event)
+                    except Exception as exc:
+                        await _fail_scenario(
+                            scenario_uuid, client_id, queue,
+                            f"event write failed: {type(exc).__name__}: {exc}",
+                        )
+                        return
+                await queue.put(event)
                 continue
             for key, update in chunk.items():
                 update = update or {}
@@ -347,7 +524,7 @@ async def _run_briefing(
 
 
 @app.post("/run-scenario")
-async def run_scenario(request: RunScenarioRequest):
+async def run_scenario(request: RunScenarioRequest, user=Depends(auth.require_role("operator"))):
     client_id = request.scenario_id
     try:
         row = await insert_scenario(client_id, request.raw_data)
@@ -387,13 +564,21 @@ async def scenario_detail(scenario_id: str):
 
 
 @app.post("/scenarios/{scenario_id}/conflicts/{conflict_id}/approve")
-async def approve_conflict(scenario_id: str, conflict_id: str, body: ApproveRequest):
+async def approve_conflict(
+    scenario_id: str,
+    conflict_id: str,
+    body: ApproveRequest,
+    user=Depends(auth.require_approver),
+):
     scenario = await repo_get_scenario(scenario_id)
     if scenario is None:
         return JSONResponse(status_code=404, content={"detail": "scenario not found"})
     try:
         result = await resolve_conflict(
-            scenario.id, conflict_id, approved_by=body.approved_by
+            scenario.id,
+            conflict_id,
+            approved_by=user.display_name,
+            approved_by_user_id=user.id,
         )
     except ValueError as exc:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
@@ -403,7 +588,7 @@ async def approve_conflict(scenario_id: str, conflict_id: str, body: ApproveRequ
     approval_event = {
         "type": "resolution_approved",
         "agent": "negotiator",
-        "message": f"Approved by {body.approved_by}: {result['decision']}",
+        "message": f"Approved by {user.display_name} ({user.role}): {result['decision']}",
         "data": result,
         "timestamp": _now(),
     }
@@ -417,7 +602,12 @@ async def approve_conflict(scenario_id: str, conflict_id: str, body: ApproveRequ
 
 
 @app.post("/scenarios/{scenario_id}/conflicts/{conflict_id}/override")
-async def override_conflict(scenario_id: str, conflict_id: str, body: OverrideRequest):
+async def override_conflict(
+    scenario_id: str,
+    conflict_id: str,
+    body: OverrideRequest,
+    user=Depends(auth.require_approver),
+):
     scenario = await repo_get_scenario(scenario_id)
     if scenario is None:
         return JSONResponse(status_code=404, content={"detail": "scenario not found"})
@@ -425,7 +615,8 @@ async def override_conflict(scenario_id: str, conflict_id: str, body: OverrideRe
         result = await resolve_conflict(
             scenario.id,
             conflict_id,
-            approved_by=body.approved_by,
+            approved_by=user.display_name,
+            approved_by_user_id=user.id,
             override_reason=body.override_reason,
             override_decision=body.override_decision,
         )
@@ -437,7 +628,7 @@ async def override_conflict(scenario_id: str, conflict_id: str, body: OverrideRe
     approval_event = {
         "type": "resolution_overridden",
         "agent": "negotiator",
-        "message": f"Overridden by {body.approved_by}: {body.override_decision}",
+        "message": f"Overridden by {user.display_name} ({user.role}): {body.override_decision}",
         "data": result,
         "timestamp": _now(),
     }

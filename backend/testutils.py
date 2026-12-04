@@ -16,24 +16,86 @@ def ws_url(base_url: str, scenario_id: str) -> str:
     return base_url.replace("http://", "ws://") + f"/ws/feed/{scenario_id}"
 
 
-def post(base_url: str, path: str, json_body: dict | None = None):
+def _cookie_header(base_url: str, email: str) -> dict:
+    """Log in once and return a Cookie header (Prompt 19)."""
+    import conftest  # keeps the password/TEST_PASSWORD in one place
+
+    with httpx.Client(timeout=15.0) as client:
+        r = client.post(
+            f"{base_url}/auth/login",
+            json={"email": email, "password": conftest.TEST_PASSWORD},
+        )
+        assert r.status_code == 200, f"login failed for {email}: {r.text}"
+        return {"Cookie": f"aegis_session={r.cookies['aegis_session']}"}
+
+
+def post(
+    base_url: str,
+    path: str,
+    json_body: dict | None = None,
+    *,
+    email: str | None = "admin@aegis.test",
+    headers: dict | None = None,
+):
+    """POST as an authenticated user.
+
+    ``email`` selects the fixture account; pass ``headers=`` to act as a
+    specific caller (including an unauthenticated one, via ``headers={}`` and
+    ``email=None``).
+    """
+
     async def _post():
+        hdrs = dict(headers) if headers is not None else _cookie_header(base_url, email)
         async with httpx.AsyncClient(timeout=30.0) as client:
-            return await client.post(base_url + path, json=json_body)
+            return await client.post(base_url + path, json=json_body, headers=hdrs)
 
     return asyncio.run(_post())
 
 
-def get(base_url: str, path: str):
-    async def _get():
+def patch(
+    base_url: str,
+    path: str,
+    json_body: dict | None = None,
+    *,
+    email: str | None = "admin@aegis.test",
+    headers: dict | None = None,
+):
+    async def _patch():
+        hdrs = dict(headers) if headers is not None else _cookie_header(base_url, email)
         async with httpx.AsyncClient(timeout=30.0) as client:
-            return await client.get(base_url + path)
+            return await client.patch(base_url + path, json=json_body, headers=hdrs)
+
+    return asyncio.run(_patch())
+
+
+def get(
+    base_url: str,
+    path: str,
+    *,
+    email: str | None = "admin@aegis.test",
+    headers: dict | None = None,
+):
+    async def _get():
+        hdrs = dict(headers) if headers is not None else _cookie_header(base_url, email)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            return await client.get(base_url + path, headers=hdrs)
 
     return asyncio.run(_get())
 
 
-def start_scenario(base_url: str, scenario_id: str, raw_data: dict) -> str:
-    r = post(base_url, "/run-scenario", {"scenario_id": scenario_id, "raw_data": raw_data})
+def start_scenario(
+    base_url: str,
+    scenario_id: str,
+    raw_data: dict,
+    *,
+    headers: dict | None = None,
+) -> str:
+    r = post(
+        base_url,
+        "/run-scenario",
+        {"scenario_id": scenario_id, "raw_data": raw_data},
+        headers=headers,
+    )
     assert r.status_code == 200, r.text
     return r.json()["scenario_id"]
 
@@ -96,8 +158,12 @@ async def read_completion(base_url: str, scenario_id: str, timeout: float = 90.0
     return events
 
 
-def approve_all(base_url: str, scenario_id: str, approved_by: str = "pytest-operator") -> list[dict]:
-    """Approve every conflict of a scenario (keys from approval_needed events)."""
+def approve_all(base_url: str, scenario_id: str, *, headers: dict | None = None) -> list[dict]:
+    """Approve every conflict of a scenario as an authenticated approver.
+
+    The approver identity is no longer a request field (Prompt 19) — it is the
+    session. ``headers`` defaults to the seeded approver account.
+    """
     replay = get(base_url, f"/scenarios/{scenario_id}")
     assert replay.status_code == 200, replay.text
     keys = [c["key"] for c in replay.json()["conflicts"] if c["status"] != "approved"]
@@ -106,7 +172,9 @@ def approve_all(base_url: str, scenario_id: str, approved_by: str = "pytest-oper
         r = post(
             base_url,
             f"/scenarios/{scenario_id}/conflicts/{key}/approve",
-            {"approved_by": approved_by},
+            {},
+            headers=headers,
+            email="approver@aegis.test",
         )
         assert r.status_code == 200, r.text
         responses.append(r.json())

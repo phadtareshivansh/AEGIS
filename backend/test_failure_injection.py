@@ -59,7 +59,7 @@ def test_dead_llm_failure_events_persisted_to_postgres(dead_llm_base):
     scenario_id = start_scenario(base, sid, RAW)
     asyncio.run(read_debate(base, scenario_id, conflicts=3, timeout=120.0))
 
-    approve_all(base, scenario_id, approved_by="failtest")
+    approve_all(base, scenario_id)
     asyncio.run(read_completion(base, scenario_id, timeout=120.0))
 
     r = get(base, f"/scenarios/{scenario_id}")

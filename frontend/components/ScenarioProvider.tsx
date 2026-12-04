@@ -56,6 +56,8 @@ async function fetchRunScenario(payload: {
 }): Promise<void> {
   const res = await fetch(`${API_BASE}/run-scenario`, {
     method: "POST",
+    // Identity is carried by the session cookie (Prompt 19) — no token in JS.
+    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -143,10 +145,10 @@ export type ScenarioContextValue = {
   previewLocation: (loc: LiveLocation) => Promise<PreviewResult>;
   pendingApprovals: number;
   runScenario: () => Promise<void>;
-  approveConflict: (conflictId: string, approvedBy: string) => Promise<void>;
+  approveConflict: (conflictId: string) => Promise<void>;
   overrideConflict: (
     conflictId: string,
-    opts: { approved_by: string; override_reason: string; override_decision: string },
+    opts: { override_reason: string; override_decision: string },
   ) => Promise<void>;
   resetScenario: () => void;
 };
@@ -462,16 +464,21 @@ export function ScenarioProvider({ children }: { children: ReactNode }) {
     setEntries((prev) => [...prev, { kind: "line", event }]);
   }, []);
 
+  /**
+   * Approve a conflict. The approver is the *authenticated session* — the
+   * body is empty on purpose (Prompt 19 removed the client-supplied name).
+   */
   const approveConflict = useCallback(
-    async (conflictId: string, approvedBy: string) => {
+    async (conflictId: string) => {
       if (!scenarioId) return;
       try {
         const res = await fetch(
           `${API_BASE}/scenarios/${scenarioId}/conflicts/${conflictId}/approve`,
           {
             method: "POST",
+            credentials: "include",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ approved_by: approvedBy }),
+            body: JSON.stringify({}),
           },
         );
         const body = await res.json();
@@ -480,7 +487,7 @@ export function ScenarioProvider({ children }: { children: ReactNode }) {
           {
             type: "resolution_approved",
             agent: "negotiator",
-            message: body.message ?? `Approved by ${approvedBy}`,
+            message: `Approved by ${body.approved_by}`,
             data: body,
             timestamp: new Date().toISOString(),
           },
@@ -497,7 +504,7 @@ export function ScenarioProvider({ children }: { children: ReactNode }) {
   const overrideConflict = useCallback(
     async (
       conflictId: string,
-      opts: { approved_by: string; override_reason: string; override_decision: string },
+      opts: { override_reason: string; override_decision: string },
     ) => {
       if (!scenarioId) return;
       try {
@@ -505,6 +512,7 @@ export function ScenarioProvider({ children }: { children: ReactNode }) {
           `${API_BASE}/scenarios/${scenarioId}/conflicts/${conflictId}/override`,
           {
             method: "POST",
+            credentials: "include",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(opts),
           },

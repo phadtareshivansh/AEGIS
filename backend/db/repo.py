@@ -3,11 +3,11 @@ import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
-from db.models import Conflict, Event, NegotiationTurn, Resolution, Scenario
+from db.models import Conflict, Event, NegotiationTurn, Resolution, Scenario, Session, User
 from db.session import async_session
 
 PENDING_NEGOTIATION = "pending_negotiation"
@@ -24,6 +24,10 @@ RETRYABLE_EXCEPTIONS = (SQLAlchemyError, OSError, asyncio.TimeoutError)
 
 
 class DuplicateClientId(Exception):
+    pass
+
+
+class DuplicateEmail(Exception):
     pass
 
 
@@ -46,6 +50,112 @@ async def call_with_retry(
             if attempt < attempts - 1:
                 await asyncio.sleep(base_backoff * (2**attempt))
     raise last_exc  # type: ignore[misc]
+
+
+async def get_user_by_email(email: str) -> User | None:
+    async with async_session() as session:
+        return (
+            await session.execute(
+                select(User).where(User.email == email.strip().lower())
+            )
+        ).scalar_one_or_none()
+
+
+async def count_users() -> int:
+    async with async_session() as session:
+        return int(
+            (await session.execute(select(func.count()).select_from(User))).scalar_one()
+        )
+
+
+async def create_user(
+    *,
+    email: str,
+    display_name: str,
+    password_hash: str,
+    role: str,
+) -> User:
+    """Insert a user. Raises :class:`DuplicateEmail` on a taken address."""
+    async with async_session() as session:
+        user = User(
+            email=email.strip().lower(),
+            display_name=display_name.strip(),
+            password_hash=password_hash,
+            role=role,
+        )
+        session.add(user)
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise DuplicateEmail(email) from exc
+        await session.refresh(user)
+        return user
+
+
+async def list_users() -> list[dict]:
+    async with async_session() as session:
+        rows = (
+            await session.execute(select(User).order_by(User.created_at.asc()))
+        ).scalars().all()
+        return [
+            {
+                "id": str(u.id),
+                "email": u.email,
+                "display_name": u.display_name,
+                "role": u.role,
+                "created_at": u.created_at.isoformat(),
+            }
+            for u in rows
+        ]
+
+
+async def update_user_role(user_id: str, role: str) -> dict | None:
+    """Set a user's role, refusing to demote the last admin.
+
+    Returns the updated user, or None when the id does not resolve. Raises
+    ValueError (=> 409) if the change would leave zero admins, which would
+    lock every future account-management action out.
+    """
+    try:
+        as_uuid = uuid.UUID(str(user_id))
+    except (ValueError, TypeError):
+        return None
+    async with async_session() as session:
+        user = await session.get(User, as_uuid)
+        if user is None:
+            return None
+        if user.role == "admin" and role != "admin":
+            admins = int(
+                (
+                    await session.execute(
+                        select(func.count()).select_from(User).where(User.role == "admin")
+                    )
+                ).scalar_one()
+            )
+            if admins <= 1:
+                raise ValueError("cannot demote the last remaining admin")
+        user.role = role
+        await session.commit()
+        await session.refresh(user)
+        return {
+            "id": str(user.id),
+            "email": user.email,
+            "display_name": user.display_name,
+            "role": user.role,
+        }
+
+
+async def revoke_user_sessions(user_id: uuid.UUID) -> int:
+    """Drop every session belonging to a user (used on role change)."""
+    async with async_session() as session:
+        rows = (
+            await session.execute(select(Session).where(Session.user_id == user_id))
+        ).scalars().all()
+        for row in rows:
+            await session.delete(row)
+        await session.commit()
+        return len(rows)
 
 
 async def _ensure_conflicts(session, scenario_id: uuid.UUID, conflicts: list[dict]) -> None:
@@ -167,10 +277,14 @@ async def persist_update(scenario_id: uuid.UUID, update: dict) -> None:
 async def _persist_update(scenario_id: uuid.UUID, update: dict) -> None:
     """Persist the structural outputs of one graph node update.
 
-    Streaming ``negotiation_turn`` chunks never reach this function — they are
-    transport-only. The final accumulated turn text lands here via
-    ``negotiation_log`` (partial transcripts included: whatever turns actually
-    completed are written as-is, never fabricated up to 4).
+    Streaming ``negotiation_turn`` *deltas* never reach this function — they are
+    transport-only. Two paths record the debate itself:
+
+    * ``negotiation_log`` here (the authority for the transcript: whatever turns
+      actually completed are written as-is, never fabricated up to 4);
+    * the per-turn ``streaming: false`` completion events, which
+      ``main._run_debate`` writes to the events table so a replay feed shows the
+      arguments, not only the outcome.
     """
     async with async_session() as session:
         scenario = await session.get(Scenario, scenario_id)
@@ -389,10 +503,16 @@ async def resolve_conflict(
     conflict_ref: str,
     *,
     approved_by: str,
+    approved_by_user_id: uuid.UUID | None = None,
     override_reason: str | None = None,
     override_decision: str | None = None,
 ) -> dict | None:
     """Transition one conflict to approved/overridden (with human fields).
+
+    ``approved_by`` is the display-name *snapshot* written into the record;
+    ``approved_by_user_id`` is the live identity reference. Both are set by
+    the endpoint from the authenticated session — never from the request
+    body, which is what makes the audit trail attributable.
 
     Idempotent by direction: approve->approve and override->override return the
     existing state; approve->override and override->approve raise ValueError
@@ -438,12 +558,14 @@ async def resolve_conflict(
             session.add(resolution)
         if status == APPROVED:
             resolution.approved_by = approved_by
+            resolution.approved_by_user_id = approved_by_user_id
             resolution.approved_at = now
         else:
             resolution.decision = override_decision
             resolution.justification = resolution.justification or override_reason
             resolution.winning_side = None
             resolution.approved_by = approved_by
+            resolution.approved_by_user_id = approved_by_user_id
             resolution.approved_at = now
             resolution.override_reason = override_reason
         conflict.status = status

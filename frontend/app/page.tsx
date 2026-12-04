@@ -2,25 +2,35 @@ import BriefingPanel from "@/components/BriefingPanel";
 import CommandCenter from "@/components/CommandCenter";
 import Hero from "@/components/Hero";
 import HowItWorks from "@/components/HowItWorks";
+import LoginPanel from "@/components/LoginPanel";
+import SessionGate from "@/components/SessionGate";
+import UserBadge from "@/components/UserBadge";
+import { AuthProvider } from "@/components/AuthProvider";
 import { ScenarioProvider } from "@/components/ScenarioProvider";
 
 export default function Home() {
   return (
+    <AuthProvider>
     <main className="flex flex-1 flex-col">
-      <header className="fixed inset-x-0 top-0 z-50 flex items-center justify-between px-6 py-5 mix-blend-difference md:px-12">
+      <header className="fixed inset-x-0 top-0 z-50 flex items-center justify-between gap-4 px-6 py-5 md:px-12">
         <span className="font-display text-lg font-extrabold tracking-tight text-foreground">
           AEGIS
         </span>
-        <span className="hidden font-mono text-xs tracking-widest text-muted sm:block">
-          v0.1
-        </span>
+        <div className="flex items-center gap-4">
+          <UserBadge />
+          <span className="hidden font-mono text-xs tracking-widest text-muted sm:block">
+            v0.2
+          </span>
+        </div>
       </header>
 
       <ScenarioProvider>
         <Hero />
-        <HowItWorks />
-        <CommandCenter />
-        <BriefingPanel />
+        <SessionGate signedOut={<LoginPanel />}>
+          <HowItWorks />
+          <CommandCenter />
+          <BriefingPanel />
+        </SessionGate>
       </ScenarioProvider>
 
       <footer className="border-t border-white/10 py-12">
@@ -36,5 +46,6 @@ export default function Home() {
         </div>
       </footer>
     </main>
+    </AuthProvider>
   );
 }

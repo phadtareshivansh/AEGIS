@@ -9,6 +9,7 @@ conflict does the briefing phase resume and emit scenario_complete.
 """
 import asyncio
 import json
+import os
 import time
 
 import httpx
@@ -16,6 +17,12 @@ import websockets
 
 API = "http://127.0.0.1:8000"
 WS = "ws://127.0.0.1:8000"
+
+# Prompt 19: this server enforces real identity. Point these at accounts that
+# already exist on it (the pytest harness seeds admin@aegis.test etc.):
+#   python -c "from conftest import auth_accounts"   # or register via /auth/register
+EMAIL = os.getenv("AEGIS_E2E_EMAIL", "approver@aegis.test")
+PASSWORD = os.getenv("AEGIS_E2E_PASSWORD", "correct-horse-battery")
 FLOOD = {
     "rainfall_mm_24h": 250,
     "river_level_m": 6.5,
@@ -70,7 +77,12 @@ async def _read_briefing(ws) -> tuple[bool, str | None]:
 async def main():
     sid = f"tokfree-ws-{int(time.time() * 1000)}"
     async with httpx.AsyncClient() as c:
-        r = await c.post(f"{API}/run-scenario", json={"scenario_id": sid, "raw_data": FLOOD})
+        r = await c.post(f"{API}/auth/login", json={"email": EMAIL, "password": PASSWORD})
+        r.raise_for_status()
+        auth = {"Cookie": f"aegis_session={r.cookies['aegis_session']}"}
+        r = await c.post(
+            f"{API}/run-scenario", json={"scenario_id": sid, "raw_data": FLOOD}, headers=auth
+        )
         r.raise_for_status()
         scenario_id = r.json()["scenario_id"]
     print("sid:", scenario_id, flush=True)
@@ -84,11 +96,16 @@ async def main():
     assert len(approvals) == 3, f"expected 3 approval_needed, got {len(approvals)}"
 
     # Human acts over HTTP on all three conflicts, then the briefing resumes.
+    # The approver is the session, not a request field (Prompt 19).
     async with httpx.AsyncClient() as c:
+        r = await c.post(f"{API}/auth/login", json={"email": EMAIL, "password": PASSWORD})
+        r.raise_for_status()
+        auth = {"Cookie": f"aegis_session={r.cookies['aegis_session']}"}
         for key in sorted(approvals):
             r = await c.post(
                 f"{API}/scenarios/{scenario_id}/conflicts/{key}/approve",
-                json={"approved_by": "e2e-operator"},
+                json={},
+                headers=auth,
             )
             r.raise_for_status()
 
@@ -107,5 +124,5 @@ async def main():
     assert "<animate" in sim_payload.get("svg", "")
     print("TOKEN-FREE HITL WS E2E: PASS")
 
-
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

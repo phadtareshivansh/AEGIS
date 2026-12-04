@@ -112,7 +112,22 @@ async def _stream_turn(
     conflict_id: str,
     writer,
 ) -> str:
-    """Stream one advocate turn; forward every chunk as a live event."""
+    """Stream one advocate turn; forward every chunk as a live event.
+
+    Two kinds of event leave here, and the distinction matters:
+
+    * **deltas** (``streaming: true``) — cumulative text after every chunk.
+      These are transport only. The websocket consumes them to animate the
+      typewriter, and they are never written to the events table (one row per
+      keystroke-batch would be ~1,600 rows per run and near-quadratic bytes).
+    * **one completion** (``streaming: false``) — emitted after the last chunk,
+      carrying the final text. ``main._run_debate`` persists exactly these, so
+      the durable event log records one row per *completed turn* while
+      ``negotiation_turns`` remains the authority for the transcript.
+
+    A turn that dies mid-stream never reaches the completion emit, so a partial
+    debate leaves a partial record — never one fabricated up to four turns.
+    """
     full = ""
     async for chunk in generate_stream(
         persona,
@@ -128,6 +143,18 @@ async def _stream_turn(
                     "agent": agent,
                     "message": full,
                     "data": {"conflict_id": conflict_id, "turn": turn, "streaming": True},
+                    "timestamp": _now(),
+                }
+            }
+        )
+    if full:
+        writer(
+            {
+                "event": {
+                    "type": "negotiation_turn",
+                    "agent": agent,
+                    "message": full,
+                    "data": {"conflict_id": conflict_id, "turn": turn, "streaming": False},
                     "timestamp": _now(),
                 }
             }

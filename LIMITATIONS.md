@@ -106,6 +106,39 @@ The validation is honest about where it fails, and those failures are structural
 
 ### Structural facts to know before using it
 
+- **Absolute probabilities have a hard floor, and "safe" never reads safe.**
+  Two of the four weights — proximity `0.25·1/(1+d)` and elevation
+  `0.20·1/(1+e/10)` — are strictly positive for every zone, so the weighted
+  score cannot fall to zero no matter what the weather does. With zero rainfall
+  and the river exactly at its danger threshold (i.e. the *best* conditions the
+  formula can be given), the floor is **0.315** for a hypothetical riverside
+  zone at sea level — `0.70 × (0.25 × 1 + 0.20 × 1)` — plus whatever the static
+  historical term contributes. Worked against the real 18-zone catalogue, the
+  worst-off zone (rv-03, 0.2 km from the river at 6 m elevation, historical risk
+  0.90) reads **0.503** in that best case. The practical consequence: the
+  conservative "safe" preset (10 mm, river at 2.0 m against a 4.0 m threshold)
+  reports **0.055–0.510**, not near-zero. A value of 0.4 in this model means
+  "ordinary terrain", not "40% chance of a damaging flood" — read the value as a
+  relative ranking (§2), never as an absolute probability.
+- **Order invariance: the ranking barely moves with the weather.** Because the
+  river and rainfall terms are constants applied to every zone within one
+  scenario, the zone *order* is driven almost entirely by static proximity,
+  elevation, and historical risk. The safe preset and a 250 mm / 6.5 m severe
+  scenario produce the **identical** top-6 order. `backend/validation/RESULTS.md`
+  records the same finding ("the top-5 output is nearly static", 6 of 7 events
+  sharing a top-5). What varies between scenarios is the magnitude, not who is
+  at the top. Do not read a reordering across runs as new information.
+- **Regression-checked, not just documented.** `backend/test_prediction.py`
+  asserts the safe-scenario maximum is exactly `0.510` and the severe maximum
+  exactly `0.796`, so this floor behaviour cannot drift silently. Note that the
+  test's own line comment calls the safe scenario "all probabilities are low";
+  the assertion it actually makes is the honest one (max < 0.55), which is not
+  the same claim as "near zero".
+- **Fixing the floor is a revalidation task, not a tweak.** Any change to the
+  weights or the factor shapes changes the numbers in §2 (including the 0.205
+  recall figure, which was measured against the formula as it stands). Treat a
+  re-weighted model as its own validation exercise — re-run the backtest in
+  `backend/validation/` before shipping it — not as a quiet parameter edit.
 - **The river factor was never tested against real gauge data.** No free, bulk,
   historical river-stage archive covers the validation window. `river_level_m`
   was a rainfall-percentile **proxy**, not real stage data. The 0.35-weight
@@ -197,6 +230,34 @@ advisory:
 
 Nothing in this prototype executes an evacuation, dispatches a vehicle, or
 spends a resource. AEGIS produces recommendations for a human to act on.
+
+---
+
+### What the identity layer does *not* give you
+
+- **No multi-tenancy.** Every authenticated user sees every scenario, across
+  the whole deployment. There is no per-organisation, per-region, or per-team
+  isolation, and no row-level authorisation. Do not run one AEGIS instance for
+  two organisations that must not see each other's incidents.
+- **No password recovery, email verification, or MFA.** An account's password
+  is only replaceable by direct database action today, and nothing verifies
+  that an email address belongs to its owner.
+- **No account deactivation, and no login rate limiting.** There is no lockout
+  after repeated failures and no per-IP throttle on `/auth/login`. Treat the
+  service as network-protected (VPN or an authenticated proxy) rather than
+  internet-facing until that exists.
+- **Role changes revoke sessions, but nothing else does.** Revoking a user's
+  sessions on a role change is implemented; a stolen cookie remains valid for
+  the session lifetime (`AEGIS_SESSION_TTL_HOURS`, default 12h) otherwise.
+  Cookies are `httpOnly` and `SameSite=Lax` by default and only marked `Secure`
+  when `AEGIS_COOKIE_SECURE=1` is set — which you must set in production.
+- **"Who approved this" is only as strong as the account.** AEGIS can now prove
+  *which account* approved a resolution and when; it cannot prove which human
+  was at the keyboard. Shared accounts defeat the audit trail, and nothing in
+  the system prevents them.
+- **Pre-auth history is unattributable.** Scenarios and resolutions created
+  before this layer existed keep their old free-text `approved_by` string and
+  have `approved_by_user_id = NULL`. They are never retro-linked to an account.
 
 ---
 
