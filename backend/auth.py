@@ -161,16 +161,18 @@ async def delete_session(token: str | None) -> None:
 
 
 def set_session_cookie(response: Response, token: str, expires_at: datetime) -> None:
-    """httpOnly + SameSite=Lax so JavaScript cannot read the token.
+    """httpOnly session cookie so JavaScript cannot read the token.
 
-    ``secure`` is off by default because local development runs over http;
-    set ``AEGIS_COOKIE_SECURE=1`` in production.
+    ``samesite`` and ``secure`` are env-tunable: local development runs over
+    http on localhost (``lax``), while a cross-site deployment such as a Vercel
+    frontend talking to a Render backend needs ``AEGIS_COOKIE_SAMESITE=none``
+    together with ``AEGIS_COOKIE_SECURE=1``.
     """
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
         httponly=True,
-        samesite="lax",
+        samesite=os.getenv("AEGIS_COOKIE_SAMESITE", "lax"),
         secure=os.getenv("AEGIS_COOKIE_SECURE", "0") == "1",
         expires=expires_at,
         path="/",
